@@ -191,8 +191,8 @@ function collectWtNodes(xml: string): { nodes: WtNode[]; plainText: string } {
   const nodes: WtNode[] = [];
   let plain = "";
   let m: RegExpExecArray | null;
-  // Self-closing tab OR a text run — keep in XML order.
-  const re = /<w:tab\b[^>]*\/>|<w:t(\s[^>]*)?>([^<]*)<\/w:t>/g;
+  // Tab definitions in w:pPr are layout only. Count run tabs for selection offsets.
+  const re = /<w:tab\b(?![^>]*\bw:(?:pos|val)\s*=)[^>]*>|<w:t(\s[^>]*)?>([^<]*)<\/w:t>/g;
   while ((m = re.exec(xml)) !== null) {
     if (m[0].startsWith("<w:tab")) {
       plain += "\t";
@@ -1157,7 +1157,7 @@ function removeXmlSpan(xml: string, xmlStart: number, xmlEnd: number): string {
 /** Plain text of one table row slice (w:t + tabs). */
 function trPlainText(trXml: string): string {
   let out = "";
-  const re = /<w:tab\b[^>]*\/>|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
+  const re = /<w:tab\b(?![^>]*\bw:(?:pos|val)\s*=)[^>]*>|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(trXml))) {
     if (m[0].startsWith("<w:tab")) out += "\t";

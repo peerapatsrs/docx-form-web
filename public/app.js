@@ -1,5 +1,6 @@
 import {
   UI_LABELS,
+  templateTabLabels,
   fieldDisplayLabel,
   formatExamplePlaceholder,
   formatMissingFieldLabel,
@@ -14,6 +15,8 @@ import {
   layoutBlocksToPlainText,
   listDisplayName,
 } from "./ui-labels.js";
+import { batchFillForm, isCompleteBatch, singleFillForm } from "./fill-request.js";
+import { paragraphStyle, tabGaps } from "./word-paragraph.js";
 import { openAiKeyDialog } from "./ai-key-dialog.js";
 import {
   aiKeyAuthHeaders,
@@ -318,8 +321,9 @@ function planQuotaLabel() {
   return "จ่ายแล้ว";
 }
 
-function dropzoneMultiSubHtml() {
-  return `หรือ <span class="linkish">เลือกไฟล์</span> — หลายเทมเพลตได้สูงสุด ${getMaxMultiTemplates()} ไฟล์ต่อครั้ง (${planQuotaLabel()})`;
+function dropzoneOrPickLabel() {
+  const max = getMaxMultiTemplates();
+  return premiumStatus.paid ? UI_LABELS.dropzoneOrPickPaid(max) : UI_LABELS.dropzoneOrPickFreeN(max);
 }
 
 function multiTabsQuotaLabel(slotCount) {
@@ -340,14 +344,8 @@ function multiUploadOptHint() {
 
 /** Refresh plan/quota copy after /api/health returns live entitlement. */
 function refreshPlanQuotaUi() {
-  const sub = document.querySelector("#dropzone .dropzone-sub");
-  if (sub) {
-    const text = sub.textContent || "";
-    // Skip tagger / other empty states that reuse .dropzone-sub
-    if (!text.includes("ไฮไลต์") && text.includes("หลายเทมเพลต")) {
-      sub.innerHTML = dropzoneMultiSubHtml();
-    }
-  }
+  const sub = document.querySelector("#dropzone .home-upload-limit");
+  if (sub) sub.textContent = dropzoneOrPickLabel();
   const label = document.querySelector(".multi-tabs-label");
   if (label) {
     const n = document.querySelectorAll(".multi-tab-item").length;
@@ -1313,7 +1311,7 @@ function wireMobileToolsMenuBanner() {
 /**
  * @param {string} message
  * @param {'error'|'success'|'progress'|'warn'} [kind]
- * @param {{ action?: { label: string, onClick: () => void }, note?: string, validation?: boolean, items?: string[] }} [opts]
+ * @param {{ action?: { label: string, onClick: () => void }, note?: string, validation?: boolean, items?: string[], onJump?: (index: number) => void }} [opts]
  */
 function showBanner(message, kind = "error", opts = {}) {
   if (!banner) return;
@@ -1367,7 +1365,8 @@ function showBanner(message, kind = "error", opts = {}) {
     banner.querySelectorAll("[data-validation-jump]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.preventDefault();
-        scrollToFirstFieldError();
+        if (opts.onJump) opts.onJump(Number(btn.getAttribute("data-validation-jump")));
+        else scrollToFirstFieldError();
       });
     });
   } else {
@@ -1924,25 +1923,26 @@ function markFieldErrorMessage(inputSelector, name, message, listRef = null) {
   }
 }
 
-/** Highlight empty / mistyped required fields and return their display names. */
-function validateBeforeSubmit() {
-  clearFieldErrors();
+/** Use the same validation for the current form, status count and every ZIP slot. */
+function validateBeforeSubmit(slot = state, highlight = true) {
+  if (highlight) clearFieldErrors();
   /** @type {string[]} */
   const missing = [];
-  const labelMap = currentFieldLabelMap();
+  const plain = layoutBlocksToPlainText(slot.fileLayout || [], slot.fileContent || "");
+  const labelMap = buildLayoutLabelMap(plain, slot.fields);
 
-  for (const f of state.fields) {
-    if (state.skip[f.name]) continue;
+  for (const f of slot.fields) {
+    if (slot.skip[f.name]) continue;
     const fieldLabel = fieldDisplayLabel(f, labelMap, f.name);
 
     if (f.type === "text" || f.type === "email") {
-      const raw = String(state.values[f.name] ?? "").trim();
+      const raw = String(slot.values[f.name] ?? "").trim();
       if (!raw) {
         missing.push(formatMissingFieldLabel(fieldLabel, undefined, f.name));
-        markFieldError(`#f-${cssId(f.name)}`, f.name);
+        if (highlight) markFieldError(`#f-${cssId(f.name)}`, f.name);
       } else if (isEmailTypedField(f.name, f) && !isValidEmailValue(raw)) {
         missing.push(formatInvalidEmailMissing(fieldLabel, f.name));
-        markFieldErrorMessage(
+        if (highlight) markFieldErrorMessage(
           `#f-${cssId(f.name)}`,
           f.name,
           UI_LABELS.invalidEmailFieldError,
@@ -1951,8 +1951,9 @@ function validateBeforeSubmit() {
     } else if (f.type === "bool") {
       // always true/false — no required check
     } else if (f.type === "image") {
-      if (!state.images[f.name]) {
+      if (!slot.images[f.name]) {
         missing.push(formatMissingFieldLabel(fieldLabel, undefined, f.name));
+        if (!highlight) continue;
         const wrap = app.querySelector(`[data-image-field="${cssAttrSelector(f.name)}"]`);
         if (wrap) {
           wrap.classList.add("has-error");
@@ -1965,17 +1966,18 @@ function validateBeforeSubmit() {
         }
       }
     } else if (f.type === "list") {
-      const rows = state.values[f.name] || [];
+      const rows = slot.values[f.name] || [];
       const listResult = collectMissingListValidation({
         fieldLabel,
         itemFields: f.itemFields,
         rows,
-        rowSkip: state.rowSkip[f.name],
+        rowSkip: slot.rowSkip[f.name],
         labelMap,
         isEmailField: isEmailTypedField,
         emailInvalid: (raw) => !isValidEmailValue(raw),
       });
       missing.push(...listResult.missing);
+      if (!highlight) continue;
       if (listResult.mode === "need-row") {
         const rep = app.querySelector(`[data-list-field="${cssAttrSelector(f.name)}"]`);
         if (rep) {
@@ -1993,7 +1995,7 @@ function validateBeforeSubmit() {
         if (isListRowEmpty(row, f.itemFields)) return;
         for (const item of f.itemFields) {
           if (item.type === "bool" || item.type === "auto") continue;
-          if (state.rowSkip[f.name]?.[idx]?.[item.name]) continue;
+          if (slot.rowSkip[f.name]?.[idx]?.[item.name]) continue;
           const raw = String(row[item.name] ?? "").trim();
           if (!raw) {
             markFieldError(
@@ -2014,7 +2016,7 @@ function validateBeforeSubmit() {
     }
   }
 
-  if (missing.length) scrollToFirstFieldError();
+  if (highlight && missing.length) scrollToFirstFieldError();
   return missing;
 }
 
@@ -2090,13 +2092,14 @@ function renderMultiTabs() {
           ]
         : [];
   if (!slots.length) return "";
+  const labels = templateTabLabels(slots);
   const tabs = slots
-    .map((s) => {
+    .map((s, i) => {
       const active = s.id === multiActiveId || slots.length === 1 ? "is-active" : "";
       const canClose = multiSlots.length > 0;
       return `<div class="multi-tab-item ${active}">
-        <button type="button" class="multi-tab ${active}" data-multi-id="${escapeAttr(s.id)}" title="${escapeAttr(s.filename)}" role="tab" aria-selected="${active ? "true" : "false"}">${escapeHtml(s.filename)}</button>
-        ${canClose ? `<button type="button" class="multi-tab-close" data-multi-close="${escapeAttr(s.id)}" title="ปิดเทมเพลตนี้" aria-label="ปิด ${escapeAttr(s.filename)}">×</button>` : ""}
+        <button type="button" class="multi-tab ${active}" data-multi-id="${escapeAttr(s.id)}" title="${escapeAttr(labels[i])}" role="tab" aria-selected="${active ? "true" : "false"}">${escapeHtml(labels[i])}</button>
+        ${canClose ? `<button type="button" class="multi-tab-close" data-multi-close="${escapeAttr(s.id)}" title="ปิดเทมเพลตนี้" aria-label="ปิด ${escapeAttr(labels[i])}">×</button>` : ""}
       </div>`;
     })
     .join("");
@@ -3545,30 +3548,7 @@ async function connectGoogleAi() {
 function countUnfilledFields() {
   try {
     if (!state.file || !state.fields?.length) return 0;
-    const labelMap = currentFieldLabelMap();
-    let n = 0;
-    for (const f of state.fields) {
-      if (state.skip[f.name]) continue;
-      if (f.type === "text" || f.type === "email") {
-        const raw = String(state.values[f.name] ?? "").trim();
-        if (!raw) n += 1;
-        else if (isEmailTypedField(f.name, f) && !isValidEmailValue(raw)) n += 1;
-      } else if (f.type === "image") {
-        if (!state.images[f.name]) n += 1;
-      } else if (f.type === "list") {
-        const listResult = collectMissingListValidation({
-          fieldLabel: fieldDisplayLabel(f, labelMap, f.name),
-          itemFields: f.itemFields,
-          rows: state.values[f.name] || [],
-          rowSkip: state.rowSkip[f.name],
-          labelMap,
-          isEmailField: isEmailTypedField,
-          emailInvalid: (raw) => !isValidEmailValue(raw),
-        });
-        n += listResult.missing.length;
-      }
-    }
-    return n;
+    return validateBeforeSubmit(state, false).length;
   } catch {
     return 0;
   }
@@ -3904,16 +3884,16 @@ function renderEmpty() {
     <div class="home-card">
       <h1 class="headline">${escapeHtml(UI_LABELS.homeHeadline)}</h1>
       <p class="subhead">${escapeHtml(UI_LABELS.homeSubhead)}</p>
-      <details class="home-about" open>
+      <details class="home-about" ${window.matchMedia("(max-width: 600px)").matches ? "" : "open"}>
         <summary>${escapeHtml(UI_LABELS.homeAboutSummary)}</summary>
         <p class="home-about-body">${escapeHtml(UI_LABELS.homeAboutBody)}</p>
       </details>
       <button type="button" class="dropzone dropzone-primary" id="dropzone" aria-label="${escapeAttr(UI_LABELS.dropzoneAriaUploadWord)}">
         <div class="dropzone-title">${escapeHtml(UI_LABELS.dropzoneDrag)}</div>
-        <div class="dropzone-sub home-upload-limit">${escapeHtml(premiumStatus.paid ? UI_LABELS.dropzoneOrPickPaid(getMaxMultiTemplates()) : UI_LABELS.dropzoneOrPickFree)}</div>
+        <div class="dropzone-sub home-upload-limit">${escapeHtml(dropzoneOrPickLabel())}</div>
         <span class="btn-primary dropzone-pick">${escapeHtml(UI_LABELS.dropzonePick)}</span>
       </button>
-      <input class="sr-only" type="file" id="fileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple aria-label="${escapeAttr(UI_LABELS.dropzoneAriaUploadTemplates)}" />
+      <input class="sr-only" type="file" tabindex="-1" aria-hidden="true" id="fileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple aria-label="${escapeAttr(UI_LABELS.dropzoneAriaUploadTemplates)}" />
       <input class="sr-only" type="checkbox" id="showFullContent" ${state.showFullContent ? "checked" : ""} tabindex="-1" aria-hidden="true" />
       <section class="tagger-entry-card home-secondary-card" aria-labelledby="taggerEntryTitle">
         <h2 class="tagger-entry-title" id="taggerEntryTitle">${escapeHtml(UI_LABELS.noTemplateTitle)}</h2>
@@ -4019,7 +3999,7 @@ function renderTaggerUpload() {
       <div class="dropzone-sub">หรือเลือกไฟล์ แล้วลากคลุมข้อความที่อยากให้เป็นช่องกรอก</div>
       <span class="btn-primary dropzone-pick">${escapeHtml(UI_LABELS.taggerPickSample)}</span>
     </button>
-    <input class="sr-only" type="file" id="taggerFileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="${escapeAttr(UI_LABELS.taggerPickSample)}" />
+    <input class="sr-only" type="file" tabindex="-1" aria-hidden="true" id="taggerFileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-label="${escapeAttr(UI_LABELS.taggerPickSample)}" />
     <p class="hint-error" id="taggerUploadError" hidden></p>
   `;
 
@@ -5189,6 +5169,7 @@ function renderTaggerWorkspace() {
   if (selectRoot) {
     decorateTaggerListFrames(selectRoot);
     decorateTaggerTableRowActions(selectRoot);
+    wireWordTabs(selectRoot);
   }
 
   bindTaggerSelection();
@@ -5243,6 +5224,7 @@ function renderTaggerPreview(layout, content) {
         else lastPart = "";
         if (b.type === "text") {
           const roleClass = part ? ` tagger-para-${part}` : "";
+          if (b.paragraph) return partLabel + renderWordParagraph(b, renderTaggerRichText, "tagger-para" + roleClass);
           return `${partLabel}<div class="tagger-para${roleClass}">${renderTaggerRichText(b.text || "")}</div>`;
         }
         if (b.type === "table") return partLabel + renderTaggerTableBlock(b);
@@ -9988,6 +9970,7 @@ async function hydrateTemplateContent(slot, opts = {}) {
       live.values = state.values;
       live.skip = state.skip;
       renderForm();
+      if (validationBannerActive) validateBeforeSubmit();
     } else {
       ensureFieldsFromLayoutTagsForSlot(live);
       persistActiveSlot();
@@ -10839,11 +10822,15 @@ function previewCoveredFieldNames() {
  * Images always stay in the sidebar; also surface any field whose tag is not
  * visible in the preview (e.g. header-only before layout includes that part).
  */
-function fieldsOutsidePreview() {
+function fieldsOutsidePreview(previewHtml) {
   if (!state.showFullContent) return state.fields;
   if (!state.fileLayout.length && !state.fileContent) return state.fields;
   const covered = previewCoveredFieldNames();
   return state.fields.filter((f) => {
+    // Paragraph loops also render an inline list, without a table's listName.
+    if (f.type === "list") {
+      return !previewHtml.includes(`data-list-field="${escapeAttr(f.name)}"`);
+    }
     if (covered.has(f.name)) return false;
     for (const a of f.aliases || []) {
       if (covered.has(a)) return false;
@@ -10918,7 +10905,7 @@ function renderForm() {
       ? `<p class="dropzone-hint">เลือกแสดงเนื้อหาแล้ว แต่ไม่พบข้อความในไฟล์</p>`
       : "";
 
-  const outsideFields = fieldsOutsidePreview();
+  const outsideFields = fieldsOutsidePreview(bodyHtml);
   const outsideImages = outsideFields.filter((f) => f.type === "image");
   const outsideOther = outsideFields.filter((f) => f.type !== "image");
   const extraTitle =
@@ -10962,11 +10949,11 @@ function renderForm() {
           ${aiBtnLabel}
         </button>
         <button type="button" class="btn-secondary btn-compact" id="attachSource" ${aiReady ? "" : "disabled"} title="${escapeAttr(attachTitle)}">${escapeHtml(attachLabel)}</button>
-        <input class="sr-only" type="file" id="attachSourceInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif" multiple aria-label="${escapeAttr(UI_LABELS.attachSourceInputAria)}" />
+        <input class="sr-only" type="file" tabindex="-1" aria-hidden="true" id="attachSourceInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif" multiple aria-label="${escapeAttr(UI_LABELS.attachSourceInputAria)}" />
         <button type="button" class="btn-secondary btn-compact" id="exportJson" title="${escapeAttr(UI_LABELS.exportJsonTitle)}">${escapeHtml(UI_LABELS.exportJson)}</button>
         <button type="button" class="btn-secondary btn-compact" id="importJson" title="${escapeAttr(UI_LABELS.importJsonTitle)}">${escapeHtml(UI_LABELS.importJson)}</button>
-        <input class="sr-only" type="file" id="importJsonInput" accept="application/json,.json" aria-label="${escapeAttr(UI_LABELS.importJsonTitle)}" />
-        <input class="sr-only" type="file" id="addTemplateInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple aria-label="${escapeAttr(UI_LABELS.addTemplateInputAria)}" />
+        <input class="sr-only" type="file" tabindex="-1" aria-hidden="true" id="importJsonInput" accept="application/json,.json" aria-label="${escapeAttr(UI_LABELS.importJsonTitle)}" />
+        <input class="sr-only" type="file" tabindex="-1" aria-hidden="true" id="addTemplateInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple aria-label="${escapeAttr(UI_LABELS.addTemplateInputAria)}" />
         <button type="button" class="btn-secondary btn-compact" id="openTaggerFromForm" title="${escapeAttr(UI_LABELS.createTemplateTitle)}">${escapeHtml(UI_LABELS.createTemplate)}</button>
         <button type="button" class="linkish" id="goHomeBtn" title="${escapeAttr(UI_LABELS.homeLinkTitle)}">${escapeHtml(UI_LABELS.homeLink)}</button>
       </div>
@@ -12226,6 +12213,62 @@ function finishSourceMapResult(data) {
   }
 }
 
+/** Both views keep their own tag/field renderer. Never split a loop or a tag
+ * across tab runs: its renderer must see the complete sequence of tokens. */
+function renderWordParagraph(block, render, extraClass) {
+  const p = block.paragraph;
+  const text = block.text || "";
+  let inner;
+  if (!text) {
+    inner = "<br>";
+  } else if (text.includes("\t") && !/\{\{\s*[#/]|\{\{[^}]*\t/.test(text) &&
+      p.align !== "center" && p.align !== "right") {
+    // A real tab in the DOM keeps tagger selection offsets equal to Word's run text.
+    const meta = escapeAttr(JSON.stringify(p));
+    inner = text.split("\n").map((line) => {
+      const parts = line.split("\t").map((part, i) => {
+        const tab = i ? '<span class="word-tab-char">\t</span>' : "";
+        return '<span class="word-tab-piece">' + tab + (part ? render(part) : "") + '</span>';
+      });
+      return '<span class="word-tab-line" data-word-tabs="' + meta + '">' + parts.join("") + '</span>';
+    }).join("");
+  } else {
+    inner = render(text);
+  }
+  return '<div class="word-para ' + extraClass + '" style="' + paragraphStyle(p) + '">' + inner + '</div>';
+}
+
+function wireWordTabs(root) {
+  const lines = root.querySelectorAll("[data-word-tabs]");
+  if (!lines.length) return;
+  const measure = (line) => {
+    const pieces = Array.from(line.children);
+    const widths = pieces.map((piece) => piece.getBoundingClientRect().width);
+    const p = JSON.parse(line.dataset.wordTabs);
+    const gaps = tabGaps(p, line.parentElement.getBoundingClientRect().width, widths, !line.previousElementSibling);
+    return { pieces, gaps };
+  };
+  const adjust = (changed) => {
+    // Read every width before writing any margins, even for long templates.
+    const rows = Array.from(changed).filter((line) => line?.isConnected).map(measure);
+    for (const { pieces, gaps } of rows) {
+      gaps.forEach((gap, i) => {
+        pieces[i + 1].style.marginLeft = gap + "px";
+      });
+    }
+  };
+  // Re-measure only tabbed lines when the preview, font or a field changes size.
+  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((entries) => {
+    const changed = new Set(entries.map(({ target }) => target.closest("[data-word-tabs]")));
+    adjust(changed);
+  });
+  adjust(lines);
+  for (const line of lines) {
+    observer?.observe(line);
+    for (const piece of line.children) observer?.observe(piece);
+  }
+}
+
 /** Render structured layout from Word (real tables + paragraph text). */
 function renderDocumentFromLayout(blocks) {
   if (!blocks?.length) return `<p class="dropzone-hint">ไม่มีข้อความในไฟล์</p>`;
@@ -12241,6 +12284,7 @@ function renderDocumentFromLayout(blocks) {
       else lastPart = "";
       if (b.type === "text") {
         const roleClass = part ? ` doc-para-${part}` : "";
+        if (b.paragraph) return partLabel + renderWordParagraph(b, renderDocumentLayout, roleClass);
         const inner = renderDocumentLayout(b.text || "");
         const body = roleClass ? `<div class="${roleClass.trim()}">${inner}</div>` : inner;
         return partLabel + body;
@@ -12797,10 +12841,10 @@ function renderInlineImageControl(name, opts = {}) {
   const showLabel = opts.showLabel !== false;
   return `<span class="doc-blank-wrap doc-blank-image-wrap ${skipped ? "is-skipped" : ""}" data-image-field="${escapeAttr(name)}">
     ${showLabel ? `<span class="doc-image-inline-label">${escapeHtml(label)}:</span>` : ""}
-    <div class="image-box doc-image-inline image-drop" tabindex="0" role="button" aria-label="${escapeAttr(UI_LABELS.imagePickButton + " — " + label)}" ${skipped ? 'aria-disabled="true"' : ""}>
+    <div class="image-box doc-image-inline image-drop" tabindex="${skipped ? -1 : 0}" role="button" aria-label="${escapeAttr(UI_LABELS.imagePickButton + " — " + label)}" ${skipped ? 'aria-disabled="true"' : ""}>
       ${body}
       <button type="button" class="sr-only pick-image" tabindex="-1" ${skipped ? "disabled" : ""}>${escapeHtml(UI_LABELS.imagePickButton)}</button>
-      <input class="sr-only image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp" ${skipped ? "disabled" : ""} />
+      <input class="sr-only image-input" type="file" tabindex="-1" aria-hidden="true" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp" ${skipped ? "disabled" : ""} />
     </div>
     <label class="doc-skip" title="${escapeAttr(UI_LABELS.skipTitle)}">
       <input type="checkbox" data-skip-field="${escapeAttr(name)}" ${skipped ? "checked" : ""} />
@@ -13058,6 +13102,7 @@ function renderListBlock(listName, innerTokens) {
 function wireDocumentPreviewEvents() {
   const root = document.getElementById("docPreview");
   if (!root) return;
+  wireWordTabs(root);
   // text / list / skip handlers already covered by wireFieldEvents via same data-* attrs
   root.querySelectorAll("table.doc-table-stretch").forEach((table) => wireTableColResize(table));
 }
@@ -13310,7 +13355,6 @@ function renderField(field) {
       <div class="field ${skipped ? "is-skipped" : ""}" data-image-field="${escapeAttr(field.name)}">
         <div class="field-head">
           <div class="field-label">${escapeHtml(label)} <span class="badge">${escapeHtml(UI_LABELS.imageBadge)}</span></div>
-          ${skipCheckbox(field.name, skipped)}
         </div>
         ${renderInlineImageControl(field.name, { label, showLabel: false })}
       </div>`;
@@ -13572,6 +13616,7 @@ function wireFieldEvents() {
     const pick = wrap.querySelector(".pick-image");
     const clear = wrap.querySelector(".clear-image");
     if (!name || !box || !input || state.skip[name]) return;
+    if (box.closest("[data-image-field]") !== wrap) return;
 
     const assign = (file) => {
       if (!file) return;
@@ -13589,8 +13634,13 @@ function wireFieldEvents() {
       e.stopPropagation();
       input.click();
     });
+    box.addEventListener("keydown", (e) => {
+      if (e.target !== box || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      input.click();
+    });
     box.addEventListener("click", (e) => {
-      if (e.target === clear) return;
+      if (e.target === clear || e.target === input) return;
       input.click();
     });
     input.addEventListener("change", () => assign(input.files?.[0] || null));
@@ -13619,142 +13669,37 @@ function wireFieldEvents() {
   });
 }
 
-/**
- * Build fill values from an arbitrary slot/state snapshot.
- * @param {{
- *   fields: typeof state.fields,
- *   values: Record<string, any>,
- *   images: Record<string, File | null>,
- *   skip: Record<string, boolean>,
- *   rowSkip: Record<string, Record<string, boolean>[]>,
- * }} snap
- */
-function buildValuesPayloadFrom(snap) {
-  /** @type {Record<string, unknown>} */
-  const values = {};
-
-  for (const f of snap.fields) {
-    if (f.type === "text") {
-      values[f.name] = snap.skip[f.name]
-        ? ""
-        : String(snap.values[f.name] ?? "");
-      for (const a of f.aliases || []) values[a] = values[f.name];
-    } else if (f.type === "bool") {
-      const on = !snap.skip[f.name] && !!snap.values[f.name];
-      values[f.name] = on ? f.trueText : f.falseText;
-      for (const a of f.aliases || []) values[a] = values[f.name];
-    } else if (f.type === "auto") {
-      values[f.name] = "1";
-      for (const a of f.aliases || []) values[a] = values[f.name];
-    } else if (f.type === "image") {
-      if (snap.skip[f.name] || !snap.images[f.name]) {
-        values[f.name] = "";
-        for (const a of f.aliases || []) values[a] = "";
-      }
-    } else if (f.type === "list") {
-      if (snap.skip[f.name]) {
-        values[f.name] = [];
-      } else {
-        const mapRow = (itemFields, row, idx, listName) => {
-          /** @type {Record<string, unknown>} */
-          const out = {};
-          for (const item of itemFields) {
-            if (item.type === "auto") {
-              out[item.name] = String(idx + 1);
-            } else if (item.type === "bool") {
-              const on =
-                !snap.rowSkip[listName]?.[idx]?.[item.name] && !!row[item.name];
-              out[item.name] = on ? item.trueText : item.falseText;
-            } else if (item.type === "list") {
-              const nested = Array.isArray(row[item.name]) ? row[item.name] : [];
-              out[item.name] = nested.map((nr, nidx) =>
-                mapRow(item.itemFields || [], nr || {}, nidx, item.name),
-              );
-            } else {
-              out[item.name] = snap.rowSkip[listName]?.[idx]?.[item.name]
-                ? ""
-                : String(row[item.name] ?? "");
-            }
-            for (const a of item.aliases || []) out[a] = out[item.name];
-          }
-          return out;
-        };
-        const rows = (snap.values[f.name] || []).map((row, idx) =>
-          mapRow(f.itemFields, row, idx, f.name),
-        );
-        values[f.name] = rows;
-        for (const a of f.aliases || []) values[a] = rows;
-      }
-    }
+function showBatchValidationSlot(id) {
+  const slot = multiSlots.find((s) => s.id === id);
+  if (!slot) return;
+  if (id !== multiActiveId) {
+    persistActiveSlot();
+    applySlotToState(slot);
+    renderForm();
   }
-
-  return values;
-}
-
-/** Build values object for the API (skipped fields become empty / []). */
-function buildValuesPayload() {
-  return buildValuesPayloadFrom(state);
-}
-
-/**
- * Validate a slot without touching the DOM. Returns missing field labels.
- * @param {typeof multiSlots[number]} slot
- */
-function missingFieldsForSlot(slot) {
-  /** @type {string[]} */
-  const missing = [];
-  const plain = layoutBlocksToPlainText(slot.fileLayout || [], slot.fileContent || "");
-  const labelMap = buildLayoutLabelMap(plain, slot.fields || []);
-  for (const f of slot.fields) {
-    if (slot.skip[f.name]) continue;
-    const fieldLabel = fieldDisplayLabel(f, labelMap, f.name);
-    if (f.type === "text" || f.type === "email") {
-      if (!String(slot.values[f.name] ?? "").trim()) {
-        missing.push(`${slot.filename}: ${fieldLabel}`);
-      }
-    } else if (f.type === "image") {
-      if (!slot.images[f.name]) missing.push(`${slot.filename}: ${fieldLabel}`);
-    } else if (f.type === "list") {
-      const rows = slot.values[f.name] || [];
-      const listResult = collectMissingListValidation({
-        fieldLabel,
-        itemFields: f.itemFields,
-        rows,
-        rowSkip: slot.rowSkip[f.name],
-        labelMap,
-      });
-      for (const label of listResult.missing) {
-        missing.push(`${slot.filename}: ${label}`);
-      }
-    }
-  }
-  return missing;
+  validateBeforeSubmit();
+  // A tab reached through an error may never have loaded its document preview.
+  void hydrateTemplateContent(slot, { silent: true });
 }
 
 async function createAllTemplatesZip() {
   persistActiveSlot();
+  const labels = templateTabLabels(multiSlots);
   /** @type {string[]} */
   const missing = [];
-  /** @type {typeof multiSlots[number] | null} */
-  let firstBad = null;
-  for (const slot of multiSlots) {
-    const slotMissing = missingFieldsForSlot(slot);
-    if (slotMissing.length && !firstBad) firstBad = slot;
-    missing.push(...slotMissing);
+  const missingSlotIds = [];
+  for (const [index, slot] of multiSlots.entries()) {
+    const slotMissing = validateBeforeSubmit(slot, false);
+    missingSlotIds.push(...slotMissing.map(() => slot.id));
+    missing.push(...slotMissing.map((label) => labels[index] + ": " + label));
   }
   if (missing.length) {
     showBanner(UI_LABELS.validationTitle(missing.length), "error", {
       validation: true,
       items: clipValidationItems(missing),
+      onJump: (index) => showBatchValidationSlot(missingSlotIds[index]),
     });
-    // Jump to the first incomplete template and paint empty cells.
-    if (firstBad && firstBad.id !== multiActiveId) {
-      persistActiveSlot();
-      multiActiveId = firstBad.id;
-      applySlotToState(firstBad);
-      renderForm();
-    }
-    validateBeforeSubmit();
+    showBatchValidationSlot(missingSlotIds[0]);
     return;
   }
 
@@ -13769,8 +13714,6 @@ async function createAllTemplatesZip() {
   showBanner(`กำลังสร้าง ${multiSlots.length} เอกสารจากค่าบนหน้าจอ…`, "progress");
   app.setAttribute("aria-busy", "true");
 
-  const fd = new FormData();
-  const items = [];
   for (const slot of multiSlots) {
     if (!slot.file || !(slot.file instanceof File) || slot.file.size <= 0) {
       showBanner(`เทมเพลต「${slot.filename}」ไม่มีไฟล์ — ลองอัปโหลดใหม่`);
@@ -13781,44 +13724,48 @@ async function createAllTemplatesZip() {
       app.removeAttribute("aria-busy");
       return;
     }
-    fd.append("templates", slot.file, slot.filename);
-    items.push({
-      filename: slot.filename,
-      values: buildValuesPayloadFrom(slot),
-      // Preferred contract: skip / rowSkip maps alongside values (API-AI-KEYS-AND-SKIP).
-      skip: slot.skip || {},
-      rowSkip: slot.rowSkip || {},
-    });
   }
-  fd.append("items", JSON.stringify(items));
 
   try {
+    const fd = batchFillForm(multiSlots);
     const res = await fetch("/api/batch-fill", { method: "POST", body: fd });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       showBanner(mapFillError(data, res.status, undefined, "สร้างเอกสารทั้งหมดไม่สำเร็จ"));
       return;
     }
-    if (data.zipBase64) {
-      const bin = atob(data.zipBase64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = data.zipName || "docx-form-batch.zip";
-      a.click();
-      URL.revokeObjectURL(url);
+    if (!data.zipBase64 || !Array.isArray(data.results)) {
+      showBanner("ไม่ได้รับ ZIP ที่สมบูรณ์ เก็บค่าที่กรอกไว้แล้ว");
+      return;
     }
-    const okN = (data.results || []).filter((r) => r.ok).length;
+    const bin = atob(data.zipBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = data.zipName || "docx-form-batch.zip";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const okN = data.results.filter((r) => r?.ok).length;
+    if (!isCompleteBatch(data, multiSlots.length)) {
+      const failures = data.results.flatMap((r, i) =>
+        r?.ok ? [] : [`${labels[i] || r?.filename} — ${r?.error || "สร้างไม่สำเร็จ"}`],
+      );
+      showBanner("ZIP มีเอกสารไม่ครบ เก็บค่าที่กรอกไว้ทุกไฟล์แล้ว", "warn", {
+        note: failures.length ? failures.join(" · ") : "ตรวจชื่อไฟล์ซ้ำและลองอีกครั้ง",
+      });
+      return;
+    }
     if (choice === "clear") {
+      const activeId = multiActiveId;
       for (const slot of multiSlots) {
         applySlotToState(slot);
         clearFilledFields();
         persistActiveSlot();
       }
-      const active = multiSlots.find((s) => s.id === multiActiveId) || multiSlots[0];
+      const active = multiSlots.find((s) => s.id === activeId) || multiSlots[0];
       if (active) applySlotToState(active);
       renderForm();
       showBanner(`ดาวน์โหลด ZIP แล้ว · สำเร็จ ${okN}/${multiSlots.length} และล้างช่องแล้ว`, "success");
@@ -13866,20 +13813,8 @@ async function onSubmit(e) {
   syncAiStatusPill();
   showBanner("");
 
-  const values = buildValuesPayload();
-  const fd = new FormData();
-  fd.append("file", state.file);
-  fd.append("values", JSON.stringify(values));
-  // Preferred contract: send skip / rowSkip maps (Backend runs toFillValues when present).
-  fd.append("skip", JSON.stringify(state.skip || {}));
-  fd.append("rowSkip", JSON.stringify(state.rowSkip || {}));
-  for (const [name, file] of Object.entries(state.images)) {
-    if (file && !state.skip[name]) {
-      fd.append(`image:${name}`, file, file.name);
-    }
-  }
-
   try {
+    const fd = singleFillForm(state);
     const res = await fetch("/api/fill", { method: "POST", body: fd });
     if (!res.ok) {
       let msg = "สร้างเอกสารไม่สำเร็จ";
@@ -13952,7 +13887,8 @@ function escapeAttr(s) {
 }
 
 function cssId(s) {
-  return String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
+  // Escape separators as well, so literal text cannot mimic an encoded character.
+  return String(s).replace(/[^a-zA-Z0-9]/gu, (ch) => "_" + ch.codePointAt(0).toString(16) + "_");
 }
 
 async function boot() {

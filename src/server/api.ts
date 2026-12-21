@@ -5,6 +5,7 @@ import {
   fillTemplate,
   formatTemplateError,
   parseTemplate,
+  type FillImageInput,
   type FormField,
 } from "./docx-engine";
 import {
@@ -77,6 +78,45 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES = MAX_DOCX_BYTES;
 const MAX_SOURCE_TOTAL_BYTES = 40 * 1024 * 1024;
 const MAX_SOURCE_FILES = 12;
+
+/** Single uploads use image:<field>, batches use image:<template index>:<field>. */
+async function readFillImages(
+  form: FormData,
+  prefix: string,
+  skip: Record<string, boolean>,
+): Promise<{ images: FillImageInput[] } | { error: string; code: string }> {
+  const images: FillImageInput[] = [];
+  for (const [key, file] of form.entries()) {
+    if (!key.startsWith(prefix) || !(file instanceof File)) continue;
+    const name = key.slice(prefix.length);
+    if (!name || skip[name]) continue;
+    if (file.size > MAX_IMAGE_BYTES) {
+      return { error: `รูป ${name} ใหญ่เกิน 8 MB`, code: "FILL_IMAGE_TOO_LARGE" };
+    }
+    const type = file.type.toLowerCase();
+    if (!file.size || (type && !type.startsWith("image/") && type !== "application/octet-stream")) {
+      return { error: `ไฟล์สำหรับ ${name} ไม่ใช่รูปภาพ`, code: "FILL_IMAGE_INVALID" };
+    }
+    images.push({
+      name,
+      buffer: Buffer.from(await file.arrayBuffer()),
+      filename: file.name || `${name}.png`,
+      mimeType: file.type,
+    });
+  }
+  return { images };
+}
+
+/** Keep entries distinct even when extracted to a case-insensitive filesystem. */
+function uniqueFilledName(filename: string, used: Set<string>): string {
+  const base = filename.replace(/\.docx$/i, "").replace(/[\\/]/g, "_") || "document";
+  let candidate = `${base}-filled.docx`;
+  for (let n = 2; used.has(candidate.normalize("NFC").toLowerCase()); n++) {
+    candidate = `${base}-filled (${n}).docx`;
+  }
+  used.add(candidate.normalize("NFC").toLowerCase());
+  return candidate;
+}
 
 /** Shared Content-Length + file-size gate for every upload route. */
 function rejectUploadTooLarge(
@@ -3550,6 +3590,7 @@ export function createApi(options: {
       const results: BatchFillResult[] = [];
       const { default: JSZip } = await import("jszip");
       const zip = new JSZip();
+      const usedNames = new Set<string>();
 
       for (let i = 0; i < templates.length; i += 1) {
         const tmpl = templates[i];
@@ -3589,12 +3630,17 @@ export function createApi(options: {
               }
             }
           }
+          const attachments = await readFillImages(form, `image:${i}:`, skip || {});
+          if ("error" in attachments) {
+            results.push({ filename: name, ok: false, error: attachments.error });
+            continue;
+          }
           const out = await fillTemplate({
             template: buffer,
             values: fillValues,
-            images: [],
+            images: attachments.images,
           });
-          const filledName = `${name.replace(/\.docx$/i, "") || "document"}-filled.docx`;
+          const filledName = uniqueFilledName(name, usedNames);
           zip.file(filledName, out);
           results.push({ filename: name, ok: true, filledName });
         } catch (err) {
@@ -3622,6 +3668,12 @@ export function createApi(options: {
         );
       }
 
+      if (Object.keys(zip.files).length !== okCount) {
+        return c.json(
+          { error: "จำนวนเอกสารใน ZIP ไม่ครบ กรุณาลองใหม่", code: "BATCH_FILL_FAILED" },
+          500,
+        );
+      }
       const zipBuf = Buffer.from(
         await zip.generateAsync({
           type: "nodebuffer",
@@ -3730,46 +3782,8 @@ export function createApi(options: {
         }
       }
 
-      const images: {
-        name: string;
-        buffer: Buffer;
-        filename: string;
-        mimeType?: string;
-      }[] = [];
-
-      for (const [key, val] of form.entries()) {
-        if (!key.startsWith("image:") || !(val instanceof File)) continue;
-        const name = key.slice("image:".length);
-        if (!name) continue;
-        if (val.size === 0) continue;
-        if (skip[name]) continue;
-        if (val.size > MAX_IMAGE_BYTES) {
-          return c.json(
-            { error: `รูป ${name} ใหญ่เกิน 8 MB`, code: "FILL_IMAGE_TOO_LARGE" },
-            400,
-          );
-        }
-        const type = (val.type || "").toLowerCase();
-        if (
-          type &&
-          !type.startsWith("image/") &&
-          type !== "application/octet-stream"
-        ) {
-          return c.json(
-            {
-              error: `ไฟล์สำหรับ ${name} ไม่ใช่รูปภาพ`,
-              code: "FILL_IMAGE_INVALID",
-            },
-            400,
-          );
-        }
-        images.push({
-          name,
-          buffer: Buffer.from(await val.arrayBuffer()),
-          filename: val.name || `${name}.png`,
-          mimeType: val.type,
-        });
-      }
+      const attachments = await readFillImages(form, "image:", skip);
+      if ("error" in attachments) return c.json(attachments, 400);
 
       const template = Buffer.from(await file.arrayBuffer());
       const uploadCheck = await validateDocxUpload(file, template);
@@ -3777,8 +3791,7 @@ export function createApi(options: {
         return c.json(unsupportedFileTypeBody(), 400);
       }
       const parsed = await parseTemplate(template);
-      const hasSkipMaps =
-        Object.keys(skip).length > 0 || Object.keys(rowSkip).length > 0;
+      const hasSkipMaps = form.has("skip") || form.has("rowSkip");
       // Always run through toFillValues when skip maps are present so empty
       // loop tables ([]) and skipped fields render cleanly with no leftover tags.
       // When skip maps are absent, keep legacy behaviour (client pre-transformed
@@ -3812,7 +3825,7 @@ export function createApi(options: {
       const out = await fillTemplate({
         template,
         values: fillValues,
-        images,
+        images: attachments.images,
       });
 
       const base = file.name.replace(/\.docx$/i, "") || "document";

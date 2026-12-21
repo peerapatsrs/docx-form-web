@@ -17,6 +17,8 @@ const targets = [
   { file: "public/ai-key-dialog.js", loader: "js" },
   { file: "public/ai-model-picker.js", loader: "js" },
   { file: "public/doc-table-fields.js", loader: "js" },
+  { file: "public/fill-request.js", loader: "js" },
+  { file: "public/word-paragraph.js", loader: "js" },
   { file: "public/app.js", loader: "js" },
   { file: "public/style.css", loader: "css" },
 ];

@@ -25,6 +25,7 @@ export type LayoutCell = {
 export type LayoutTextBlock = {
   type: "text";
   text: string;
+  paragraph?: ParagraphFormat;
   /** Present when this block comes from a header/footer part. */
   part?: "header" | "footer";
 };
@@ -94,13 +95,119 @@ function mapJc(val: string | undefined): CellAlign | undefined {
   }
 }
 
-/** First explicit w:jc in the cell (usually the first paragraph). */
-function parseCellAlign(tcXml: string): CellAlign | undefined {
+type TabStop = { pos: number; align: "left" | "right" | "center" };
+export type ParagraphFormat = {
+  align?: CellAlign;
+  left?: number;
+  right?: number;
+  firstLine?: number;
+  before?: number;
+  after?: number;
+  tabs?: TabStop[];
+  defaultTab?: number;
+  textWidth?: number;
+};
+
+// Word records positioning in twips. Keep these values out of the plain text
+// used for field detection and tagger selections.
+function attr(tag: string, name: string) {
+  if (!tag) return undefined;
+  return new RegExp(`\\bw:${name}\\s*=\\s*["']([^"']*)["']`).exec(tag)?.[1];
+}
+
+function twips(tag: string, name: string) {
+  const raw = attr(tag, name);
+  return raw && /^-?\d+$/.test(raw) && Math.abs(Number(raw)) <= 31680
+    ? Number(raw)
+    : undefined;
+}
+
+function paragraphProperties(xml: string) {
+  const pr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(xml)?.[1] || "";
+  // A nested w:pPrChange contains the previous revision, not the active format.
+  return pr.split(/<w:pPrChange\b/, 1)[0];
+}
+
+function applyProperties(base: ParagraphFormat, pr: string): ParagraphFormat {
+  const result = { ...base };
+  const align = mapJc(attr(/<w:jc\b[^>]*>/.exec(pr)?.[0] || "", "val"));
+  if (align) result.align = align;
+  const ind = /<w:ind\b[^>]*>/.exec(pr)?.[0] || "";
+  const left = twips(ind, "start") ?? twips(ind, "left");
+  const right = twips(ind, "end") ?? twips(ind, "right");
+  const hanging = twips(ind, "hanging");
+  const first = hanging != null ? -hanging : twips(ind, "firstLine");
+  if (left != null) result.left = left;
+  if (right != null) result.right = right;
+  if (first != null) result.firstLine = first;
+  const spacing = /<w:spacing\b[^>]*>/.exec(pr)?.[0] || "";
+  for (const key of ["before", "after"] as const) {
+    const value = twips(spacing, key);
+    if (value != null) result[key] = value;
+  }
+  if (pr.includes("<w:tabs")) {
+    const stops = new Map(base.tabs?.map((t) => [t.pos, t]));
+    for (const [tag] of pr.matchAll(/<w:tab\b[^>]*>/g)) {
+      const pos = twips(tag, "pos");
+      if (pos == null || pos < 0) continue;
+      const type = attr(tag, "val");
+      if (type === "clear") stops.delete(pos);
+      else if (type !== "bar") {
+        const align = mapJc(type);
+        stops.set(pos, { pos, align: align === "right" || align === "center" ? align : "left" });
+      }
+    }
+    result.tabs = [...stops.values()].sort((a, b) => a.pos - b.pos);
+  }
+  return result;
+}
+
+function paragraphReader(styles: string, settings: string, document: string) {
+  const defaults = /<w:pPrDefault\b[^>]*>([\s\S]*?)<\/w:pPrDefault>/.exec(styles)?.[1] || "";
+  const base = applyProperties({}, paragraphProperties(defaults));
+  const tab = twips(/<w:defaultTabStop\b[^>]*>/.exec(settings)?.[0] || "", "val");
+  base.defaultTab = tab && tab > 0 ? tab : 720;
+  const page = /<w:pgSz\b[^>]*>/.exec(document)?.[0] || "";
+  const margins = /<w:pgMar\b[^>]*>/.exec(document)?.[0] || "";
+  const width = twips(page, "w");
+  const l = twips(margins, "left");
+  const r = twips(margins, "right");
+  if (width && l != null && r != null && width > l + r) base.textWidth = width - l - r;
+
+  const byId = new Map<string, { parent?: string; pr: string }>();
+  let defaultId = "";
+  for (const [, tag, body] of styles.matchAll(/<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g)) {
+    const id = attr(tag, "styleId");
+    if (!id || attr(tag, "type") !== "paragraph") continue;
+    if (/^(1|true|on)$/.test(attr(tag, "default") || "")) defaultId = id;
+    const parent = attr(/<w:basedOn\b[^>]*>/.exec(body)?.[0] || "", "val");
+    byId.set(id, { parent, pr: paragraphProperties(body) });
+  }
+  const cache = new Map<string, ParagraphFormat>();
+  const resolve = (id: string, depth = 0): ParagraphFormat => {
+    const style = byId.get(id);
+    if (!style || depth >= 32) return base;
+    const cached = cache.get(id);
+    if (cached) return cached;
+    const result = applyProperties(style.parent ? resolve(style.parent, depth + 1) : base, style.pr);
+    cache.set(id, result);
+    return result;
+  };
+  return (xml: string) => {
+    const pr = paragraphProperties(xml);
+    const id = attr(/<w:pStyle\b[^>]*>/.exec(pr)?.[0] || "", "val");
+    const inherited = resolve(id && byId.has(id) ? id : defaultId);
+    return pr ? applyProperties(inherited, pr) : inherited;
+  };
+}
+
+/** First paragraph alignment, including paragraph styles. */
+function parseCellAlign(tcXml: string, readParagraph: ReturnType<typeof paragraphReader>): CellAlign | undefined {
   const pRe = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g;
   let m: RegExpExecArray | null;
   while ((m = pRe.exec(tcXml))) {
     const p = m[1];
-    const jc = mapJc(/<w:jc\b[^>]*\bw:val="([^"]*)"/.exec(p)?.[1]);
+    const jc = readParagraph(p).align;
     if (jc) return jc;
     if (/<w:t[\s>]/.test(p)) break;
   }
@@ -142,10 +249,11 @@ function decodeXmlEntities(s: string): string {
 /** Cell/paragraph plain: <w:t> text with <w:tab/> as \\t (Word tab spacing). */
 function cellPlainText(tcXml: string): string {
   let out = "";
-  const re = /<w:tab\b[^>]*\/>|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
+  const re = /<w:tab\b(?![^>]*\bw:(?:pos|val)\s*=)[^>]*>|<w:(?:br|cr)\b[^>]*>|<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(tcXml))) {
     if (m[0].startsWith("<w:tab")) out += "\t";
+    else if (m[0].startsWith("<w:br") || m[0].startsWith("<w:cr")) out += "\n";
     else out += decodeXmlEntities(m[1] || "");
   }
   return out;
@@ -221,14 +329,14 @@ function findTopLevelSpans(
   return out;
 }
 
-function parseTableRawRows(tblInner: string): RawCell[][] {
+function parseTableRawRows(tblInner: string, readParagraph: ReturnType<typeof paragraphReader>): RawCell[][] {
   const rows: RawCell[][] = [];
   for (const tr of findTopLevelSpans(tblInner, "tr")) {
     const cells: RawCell[] = [];
     let startCol = 0;
     for (const tc of findTopLevelSpans(tr.inner, "tc")) {
       const { colspan, vMerge } = parseTcProps(tc.inner);
-      const align = parseCellAlign(tc.inner);
+      const align = parseCellAlign(tc.inner, readParagraph);
       const widthDxa = parseTcWidth(tc.inner);
       cells.push({
         text: cellPlainText(tc.inner),
@@ -382,14 +490,13 @@ function reorderFloatingTableCaptions(blocks: LayoutBlock[]): LayoutBlock[] {
         /ดังนี้\s*$/.test(first) ||
         (!!b.listName && first.includes(b.listName));
       if (looksLikeCaption && first) {
-        out.push({ type: "text", text: first });
+        out.push({ ...next, text: first });
         out.push(b);
-        const rest = paras.slice(1).join("\n").trim();
-        blocks[i + 1] = { type: "text", text: rest };
+        if (paras.length > 1) out.push({ ...next, text: paras.slice(1).join("\n") });
+        i++;
         continue;
       }
     }
-    if (b.type === "text" && !b.text.trim()) continue;
     out.push(b);
   }
   return out;
@@ -437,16 +544,24 @@ function peekNearbyImageLabel(textBuf: string[]): string | undefined {
 /** Walk a Word story part (body / hdr / ftr) into layout blocks. */
 function walkStoryXml(
   storyXml: string,
+  readParagraph: ReturnType<typeof paragraphReader>,
   part?: "header" | "footer",
 ): LayoutBlock[] {
   const blocks: LayoutBlock[] = [];
-  let textBuf: string[] = [];
+  let textBuf: LayoutTextBlock[] = [];
   const flushText = () => {
-    const text = textBuf.join("").replace(/\n{3,}/g, "\n\n").trim();
-    if (text) {
-      const block: LayoutTextBlock = { type: "text", text };
-      if (part) block.part = part;
+    // Keep loops spanning several paragraphs in a single tokenization pass.
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < textBuf.length; i++) {
+      for (const [, marker] of textBuf[i].text.matchAll(/\{\{\s*([#/])[^}]*\}\}/g)) {
+        depth = marker === "#" ? depth + 1 : Math.max(0, depth - 1);
+      }
+      if (depth && i < textBuf.length - 1) continue;
+      const block = textBuf[start];
+      if (i > start) block.text = textBuf.slice(start, i + 1).map((b) => b.text).join("\n");
       blocks.push(block);
+      start = i + 1;
     }
     textBuf = [];
   };
@@ -502,7 +617,7 @@ function walkStoryXml(
       const inner = tblXml.replace(/^<w:tbl\b[^>]*>/, "").replace(/<\/w:tbl>$/, "");
       flushText();
       const floating = /<w:tblpPr\b/.test(tblXml);
-      const rows = parseTableRawRows(inner);
+      const rows = parseTableRawRows(inner, readParagraph);
       const colWidths = parseTblGridWidths(inner);
       if (rows.length) {
         const block = tableToBlock(rows, floating, colWidths);
@@ -514,19 +629,22 @@ function walkStoryXml(
     }
 
     if (pAt >= 0) {
-      const slice = wrapped.slice(pAt, pAt + 6);
-      if (!(slice.startsWith("<w:p>") || slice.startsWith("<w:p "))) {
+      const open = /^<w:p\b[^>]*>/.exec(wrapped.slice(pAt))?.[0];
+      if (!open) {
         pos = pAt + 4;
         continue;
       }
-      const end = wrapped.indexOf("</w:p>", pAt);
+      const end = open.endsWith("/>") ? pAt + open.length : wrapped.indexOf("</w:p>", pAt);
       if (end < 0) break;
-      const pXml = wrapped.slice(pAt, end + "</w:p>".length);
+      pos = open.endsWith("/>") ? end : end + "</w:p>".length;
+      const pXml = wrapped.slice(pAt, pos);
       const imageFields = imageFieldsFromParagraph(pXml);
       const t = paragraphPlainText(pXml);
+      const para: LayoutTextBlock = { type: "text", text: t, paragraph: readParagraph(pXml) };
+      if (part) para.part = part;
       if (imageFields.length) {
-        const nearby = peekNearbyImageLabel(textBuf);
-        if (t) textBuf.push(t + "\n");
+        const nearby = peekNearbyImageLabel(textBuf.map((b) => b.text + "\n"));
+        if (t) textBuf.push(para);
         flushText();
         for (const img of imageFields) {
           const block: LayoutImageBlock = {
@@ -538,25 +656,15 @@ function walkStoryXml(
           if (part) block.part = part;
           blocks.push(block);
         }
-      } else if (t) {
-        textBuf.push(t + "\n");
       } else {
-        textBuf.push("\n");
+        textBuf.push(para);
       }
-      pos = end + "</w:p>".length;
       continue;
     }
     break;
   }
   flushText();
   return blocks;
-}
-
-function markPart(
-  blocks: LayoutBlock[],
-  part: "header" | "footer",
-): LayoutBlock[] {
-  return blocks.map((b) => ({ ...b, part }));
 }
 
 /**
@@ -566,6 +674,10 @@ function markPart(
 export async function extractDocumentLayout(buffer: Buffer): Promise<DocumentLayout> {
   const zip = await JSZip.loadAsync(buffer);
   const blocks: LayoutBlock[] = [];
+  const [styles, settings, document] = await Promise.all(
+    ["styles", "settings", "document"].map((name) => zip.file("word/" + name + ".xml")?.async("string")),
+  );
+  const readParagraph = paragraphReader(styles || "", settings || "", document || "");
 
   const headerNames = Object.keys(zip.files)
     .filter((n) => /^word\/header\d+\.xml$/i.test(n))
@@ -574,14 +686,10 @@ export async function extractDocumentLayout(buffer: Buffer): Promise<DocumentLay
     const file = zip.file(name);
     if (!file) continue;
     const xml = await file.async("string");
-    blocks.push(...markPart(walkStoryXml(xml, "header"), "header"));
+    blocks.push(...walkStoryXml(xml, readParagraph, "header"));
   }
 
-  const main = zip.file("word/document.xml");
-  if (main) {
-    const xml = await main.async("string");
-    blocks.push(...reorderFloatingTableCaptions(walkStoryXml(xml)));
-  }
+  if (document) blocks.push(...reorderFloatingTableCaptions(walkStoryXml(document, readParagraph)));
 
   const footerNames = Object.keys(zip.files)
     .filter((n) => /^word\/footer\d+\.xml$/i.test(n))
@@ -590,7 +698,7 @@ export async function extractDocumentLayout(buffer: Buffer): Promise<DocumentLay
     const file = zip.file(name);
     if (!file) continue;
     const xml = await file.async("string");
-    blocks.push(...markPart(walkStoryXml(xml, "footer"), "footer"));
+    blocks.push(...walkStoryXml(xml, readParagraph, "footer"));
   }
 
   return { blocks };

@@ -271,7 +271,6 @@ export const UI_LABELS = Object.freeze({
   logoutConfirmBody: "จะออกจากบัญชีนี้บนเครื่องนี้ — งานในเครื่อง (ดราฟ/คีย์ท้องถิ่น) ยังอยู่",
   logoutConfirmOk: "ออกจากระบบ",
   aiCancelNeutral: "ยกเลิกการรอ AI แล้ว",
-  dropzoneOrPickFree: "หรือเลือกไฟล์ · สูงสุดตามโควตาแผนฟรี",
   dropzoneOrPickPaid: (n) => `หรือเลือกไฟล์ · สูงสุด ${n} ไฟล์ต่อครั้ง (แผนจ่ายแล้ว)`,
   dropzoneOrPickFreeN: (n) => `หรือเลือกไฟล์ · สูงสุด ${n} ไฟล์ต่อครั้ง (ฟรี)`,
 
@@ -280,6 +279,15 @@ export const UI_LABELS = Object.freeze({
   extraFieldsTitle: "ฟิลด์เพิ่มเติม",
   extraFieldsImagesTitle: "ฟิลด์เพิ่มเติม (รูปภาพ)",
 });
+
+/** Prefix duplicate names so tabs and validation messages stay distinct even when clipped. */
+export function templateTabLabels(slots) {
+  const names = slots.map((slot) => slot.filename.normalize("NFC").toLowerCase());
+  const duplicates = new Set(names.filter((name, i) => names.indexOf(name) !== i));
+  return slots.map((slot, i) =>
+    duplicates.has(names[i]) ? `${i + 1} · ${slot.filename}` : slot.filename,
+  );
+}
 
 /**
  * Cap a validation item list and append an "and N more" trailer when needed.
@@ -372,8 +380,8 @@ export function seedListRowsIfEmpty(current) {
 }
 
 /**
- * A list/table row is fully empty when every text/email cell is blank.
- * Bool/auto columns are ignored (they always have a value).
+ * Text rows need content. In a checkbox-only list both true and false are
+ * meaningful, while an entirely uninitialized or auto-only row is empty.
  * @param {Record<string, unknown> | null | undefined} row
  * @param {Array<{ name?: string, type?: string }> | null | undefined} itemFields
  */
@@ -384,14 +392,13 @@ export function isListRowEmpty(row, itemFields) {
     (f) => f && f.type !== "bool" && f.type !== "auto",
   );
   if (textFields.length === 0) {
-    // No fillable cells — treat as empty so seeded rows do not count as filled.
-    return true;
+    return !fields.some((f) => f?.type === "bool" && typeof data[f.name] === "boolean");
   }
   return textFields.every((f) => !String(data[f.name] ?? "").trim());
 }
 
 /**
- * True when at least one row has any non-empty text/email cell.
+ * True when at least one row has a value.
  * @param {unknown} rows
  * @param {Array<{ name?: string, type?: string }> | null | undefined} itemFields
  */

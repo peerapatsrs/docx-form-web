@@ -60,6 +60,23 @@ const noop = mergeMissingTextFields(
 );
 assert.deepEqual(noop.added, []);
 
+const checklist = {
+  type: "list", name: "list",
+  itemFields: [
+    { name: "+index", type: "auto" },
+    { name: "first?YES,NO", type: "bool", aliases: ["first"] },
+    { name: "nested", type: "list", itemFields: [{ name: "item", type: "text" }] },
+  ],
+};
+const loopTags = collectSelfTagsFromText(
+  "{{#list}}{{+index}} {{first?YES,NO}} {{first}} {{#nested}}{{item}}{{/}}{{/}} {{outside}}",
+);
+const fallback = mergeMissingTextFields([checklist], loopTags);
+assert.deepEqual(fallback.added, ["outside"]);
+assert.deepEqual(fallback.fields, [checklist, { name: "outside", type: "text" }]);
+const rootItem = { name: "item", type: "text" };
+assert.deepEqual(mergeMissingTextFields([rootItem, checklist], ["item"]).fields, [rootItem, checklist]);
+
 const html = renderCellTemplateHtml(
   "{{ชื่อผู้ติดต่อ}}",
   (name) =>

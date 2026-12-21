@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import {
   UI_LABELS,
+  templateTabLabels,
   fieldDisplayLabel,
   formatExamplePlaceholder,
   formatMissingFieldLabel,
@@ -23,6 +24,11 @@ import {
 } from "../public/ui-labels.js";
 
 console.log("ui-labels-unit-test");
+
+assert.deepEqual(
+  templateTabLabels([{ filename: "review.docx" }, { filename: "Review.docx" }, { filename: "อื่น.docx" }]),
+  ["1 · review.docx", "2 · Review.docx", "อื่น.docx"],
+);
 
 assert.equal(UI_LABELS.exportJson, "ส่งออกค่า");
 assert.equal(UI_LABELS.importJson, "นำเข้าค่า");
@@ -168,6 +174,17 @@ assert.equal(isListRowEmpty({ name: "A" }, itemFields7), false);
 assert.equal(listHasFilledRow([{}], itemFields7), false);
 assert.equal(listHasFilledRow(seedListRowsIfEmpty([]), itemFields7), false);
 assert.equal(listHasFilledRow([{ name: "A" }, {}], itemFields7), true);
+
+const checklist = [{ name: "+index", type: "auto" }, { name: "found", type: "bool" }];
+assert.equal(isListRowEmpty({}, checklist), true);
+assert.equal(isListRowEmpty({ found: true }, checklist), false);
+assert.equal(isListRowEmpty({ found: false }, checklist), false);
+assert.equal(isListRowEmpty({ "+index": "1" }, [checklist[0]]), true);
+assert.deepEqual(collectMissingListValidation({
+  fieldLabel: "เช็กลิสต์",
+  itemFields: checklist,
+  rows: [{ found: true }],
+}).missing, []);
 
 const emptySeeded = collectMissingListValidation({
   fieldLabel: "รายการสินค้า",

@@ -415,10 +415,21 @@ function compatRowSkipFlag(
   return compatSkipFlag(row as Record<string, boolean>, itemName);
 }
 
+/** Older web clients sent the rendered checkbox text alongside skip maps. */
+function checkboxText(
+  field: { trueText: string; falseText: string },
+  value: unknown,
+  skipped: boolean,
+): string {
+  if (skipped) return field.falseText;
+  if (value === field.falseText || value === field.trueText) return value;
+  return value ? field.trueText : field.falseText;
+}
+
 /**
  * Convert draft values/skip into the payload shape expected by fillTemplate
  * (bool → trueText/falseText, auto row numbers, skipped → "" / [], nested lists).
- * Mirrors the browser buildValuesPayload(). Legacy NFKC value/skip keys resolve
+ * Legacy NFKC value/skip keys resolve
  * onto current NFC field names via lookupCompatValue.
  */
 export function toFillValues(
@@ -441,10 +452,11 @@ export function toFillValues(
       if (item.type === "auto") {
         writeAliased(rowOut, item, String(idx + 1));
       } else if (item.type === "bool") {
-        const on =
-          !compatRowSkipFlag(rowSkip, listName, idx, item.name) &&
-          !!compatBagValue(rowBag, item.name);
-        writeAliased(rowOut, item, on ? item.trueText : item.falseText);
+        writeAliased(rowOut, item, checkboxText(
+          item,
+          compatBagValue(rowBag, item.name),
+          compatRowSkipFlag(rowSkip, listName, idx, item.name),
+        ));
       } else if (item.type === "list") {
         if (
           compatSkipFlag(skip, item.name) ||
@@ -489,9 +501,11 @@ export function toFillValues(
       continue;
     }
     if (f.type === "bool") {
-      const on =
-        !compatSkipFlag(skip, f.name) && !!compatBagValue(values, f.name);
-      writeAliased(out, f, on ? f.trueText : f.falseText);
+      writeAliased(out, f, checkboxText(
+        f,
+        compatBagValue(values, f.name),
+        compatSkipFlag(skip, f.name),
+      ));
       continue;
     }
     if (f.type === "auto") {

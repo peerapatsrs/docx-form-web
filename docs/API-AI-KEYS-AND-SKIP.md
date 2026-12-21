@@ -481,7 +481,7 @@ Loop tables (`{{#list}}`…`{{/}}`) keep the existing list field + `templateCell
 | Field | Type | Meaning |
 |-------|------|---------|
 | `file` | `.docx` | Template |
-| `values` | JSON object | Field values as edited (lists are arrays of row objects) |
+| `values` | JSON object | Field values as edited, including JSON booleans for checkboxes at every level and arrays of row objects for lists |
 | `skip` | JSON object | `{ "<fieldName>": true }` — field/table skipped (“ข้าม”) |
 | `rowSkip` | JSON object | `{ "<listName>": [ { "<item>": true }, … ] }` — per-cell skip inside rows |
 | `image:<name>` | file | Optional; omitted automatically when `skip[name]` |
@@ -498,6 +498,12 @@ When `skip` / `rowSkip` are present, the server runs `toFillValues(fields, value
 ### `POST /api/batch-fill`
 
 Each `items[]` entry may include optional `skip` / `rowSkip` alongside `values` (same semantics).
+Upload each non-skipped image as `image:<index>:<field>` using the zero-based position in
+`templates` and `items`. For example, `image:1:logo` belongs to the second template.
+The same 8 MB per-image and overall request limits apply as for single fill.
+Duplicate filenames get numbered ZIP entries. Use `results[i].filledName` for the exact name.
+Partial success can return HTTP 200 with a ZIP containing only successful documents.
+Keep all form values until every result succeeds with a distinct filename and a ZIP is present.
 
 ### Error codes (fill)
 

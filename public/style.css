@@ -2897,6 +2897,45 @@ textarea.doc-blank:focus,
   -moz-tab-size: 8;
 }
 
+/* The same paragraph geometry in the template editor and the fill preview. */
+.doc-body .word-para {
+  margin: 0;
+  line-height: 1.7;
+  text-indent: var(--word-first, 0);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.word-para :is(.doc-blank-wrap, .doc-list, .tagger-chip, .doc-bool-wrap) {
+  text-indent: 0;
+  white-space: normal;
+}
+
+.word-tab-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  text-indent: 0;
+  min-height: 1.7em;
+}
+
+.word-tab-line:first-child {
+  margin-left: var(--word-first, 0);
+}
+
+.word-tab-piece {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.word-tab-char {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
 /* Preserve Word <w:tab/> gaps inside table cells (default white-space collapses tabs). */
 .tagger-select-root .doc-table td,
 .tagger-select-root .doc-table th,
@@ -5743,6 +5782,21 @@ button.danger:hover {
 
 .home-upload-opt {
   margin-top: 0.85rem;
+}
+
+@media (max-width: 600px) {
+  .home-card {
+    padding: 1rem;
+  }
+
+  .home-card .dropzone-primary {
+    padding: 1.25rem 0.65rem;
+  }
+
+  .home-card .dropzone-primary::before {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 /* Tagger entry nested in home-card (restored; keep single-column mockup 01). */

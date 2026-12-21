@@ -122,11 +122,16 @@ export function mergeMissingTextFields(fields, tagNames) {
   const list = Array.isArray(fields) ? fields.slice() : [];
   /** @type {Set<string>} */
   const known = new Set();
-  for (const f of list) {
-    if (!f?.name) continue;
+  // The layout contains row tags too. These belong to their list, not the root form.
+  const remember = (f) => {
+    if (!f?.name) return;
     known.add(String(f.name));
     for (const a of f.aliases || []) known.add(String(a));
-  }
+    if (f.type === "list") {
+      for (const child of f.itemFields || []) remember(child);
+    }
+  };
+  for (const f of list) remember(f);
   /** @type {string[]} */
   const added = [];
   for (const raw of tagNames || []) {
